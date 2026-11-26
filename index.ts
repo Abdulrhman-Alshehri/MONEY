@@ -23,6 +23,7 @@ const KEYWORDS: [RegExp, string][] = [
 function parse(t: string) {
   const text = t.replace(/[​-‏‪-‮﻿]/g, '').replace(/\s+/g, ' ').trim();
   if (/otp|\bcode\b|رمز|كلمة المرور|التحقق/i.test(text)) return null; // never store login codes
+  if (/^إضافة\s*[أا]موال/.test(text)) return null; // the wallet confirming a top-up: the bank's SMS for it is the payment
   const am = text.match(/SAR\s*([\d,]+(?:\.\d+)?)/i) ?? text.match(/([\d,]+(?:\.\d+)?)\s*SAR/i);
   const amount = am ? parseFloat(am[1].replace(/,/g, '')) : null;
   let type = 'other', kind = 'unknown', merchant: string | null = null, city: string | null = null;
@@ -34,7 +35,8 @@ function parse(t: string) {
   } else if (/حوالة|تحويل/.test(text)) {
     type = 'transfer';
     kind = isIn ? 'transfer_in' : 'transfer_out';
-    merchant = text.match(/\d{4}\*?\s*([^\d*]+?)\s*\d{2}\/\d{2}\/\d{2}/)?.[1]?.trim() ?? text.match(/إلى\s*:?\s*(\*+\d{4})/)?.[1] ?? null;
+    // the bank cuts long names short with a *; a wallet names the other account as **NNNN
+    merchant = text.match(/\d{4}\*?\s*([^\d*]+?)\*?\s*\d{2}\/\d{2}\/\d{2}/)?.[1]?.trim() ?? text.match(/(?:إلى|حساب المرسل)\s*:?\s*(\*+\d{4})/)?.[1] ?? null;
   } else if (/رواتب|راتب/.test(text)) {
     type = 'bank'; kind = 'income'; merchant = 'Salary';
   } else if (/سحب\s*نقدي/.test(text)) {
@@ -45,17 +47,17 @@ function parse(t: string) {
     type = 'atm'; kind = 'cash_in'; merchant = 'Cash deposit';
   } else if (/[إا]عادة|استرداد|عكس|مرتجع/.test(text)) {
     type = 'pos'; kind = 'refund';
-    merchant = text.match(/من\s+(?![*\d])(.+?)\s*(?:مدى|في|$)/)?.[1]?.trim() ?? null;
+    merchant = text.match(/من\s*(?![\s*\d])(.+?)\s*(?:مدى|في|$)/)?.[1]?.trim() ?? null;
   } else if (/شراء|خصم|سداد/.test(text)) {
     type = text.includes('POS') ? 'pos' : /دولي/.test(text) ? 'intl' : 'online';
     kind = 'purchase';
-    merchant = text.match(/من\s+(?![*\d])(.+?)\s*مدى/)?.[1]?.trim() ?? text.match(/لدى\s*(.+?)\s*\d{4}-\d{2}-\d{2}/)?.[1]?.trim() ?? null;
+    merchant = text.match(/من\s*(?![\s*\d])(.+?)\s*مدى/)?.[1]?.trim() ?? text.match(/لدى\s*(.+?)\s*\d{4}-\d{2}-\d{2}/)?.[1]?.trim() ?? null;
   }
   let occurred_at: string | null = null;
-  const d = text.match(/(\d{2}):(\d{2})\s+(\d{2})\/(\d{2})\/(\d{2})/);
+  const d = text.match(/(\d{2}):(\d{2})\s+(\d{2})\/(\d{2})\/(?:20)?(\d{2})(?!\d)/);
   if (d) occurred_at = `20${d[5]}-${d[4]}-${d[3]}T${d[1]}:${d[2]}:00+03:00`;
   else {
-    const e = text.match(/(\d{2})\/(\d{2})\/(\d{2})\s+(\d{2}):(\d{2})/);
+    const e = text.match(/(\d{2})\/(\d{2})\/(?:20)?(\d{2})\s+(\d{2}):(\d{2})/);
     if (e) occurred_at = `20${e[3]}-${e[2]}-${e[1]}T${e[4]}:${e[5]}:00+03:00`;
   }
   if (!occurred_at) { // a wallet's messages: 2026-11-08 22:51
@@ -871,6 +873,45 @@ async function handle(req: Request): Promise<Response> {
     const { error: e2 } = await db.from('payments').insert(missing);
     if (e2) return json({ error: e2.message }, 500);
     return json({ ok: true, restored: show });
+  }
+  // Reads saved SMS again with today's parse(), after the bank changes its wording: fills merchants and dates it missed,
+  // gives those still on the default category their rule's, pairs wallet payments missed for lack of a name, and removes
+  // unrecognised messages that parse() now drops. Nothing counted is removed. `dry` only counts.
+  if (req.method === 'POST' && action === 'reparse') {
+    const b = await req.json().catch(() => ({}));
+    const { data, error } = await readAll(() => db.from('payments').select('id,raw_text,merchant,category,kind,occurred_at,created_at,excluded,note').eq('source', 'sms').order('created_at').order('id'));
+    if (error) return json({ error: error.message }, 500);
+    // deno-lint-ignore no-explicit-any
+    const patches = new Map<string, any>(), drops: string[] = [], n = { merchants: 0, categories: 0, dates: 0, pairs: 0 };
+    const put = (id: string, k: Record<string, unknown>) => patches.set(id, { ...(patches.get(id) ?? {}), ...k });
+    for (const r of data) {
+      if (!r.raw_text) continue;
+      const p = parse(r.raw_text);
+      if (!p) { if (r.kind === 'unknown') drops.push(r.id); continue; }
+      if (!r.occurred_at && p.occurred_at) { put(r.id, { occurred_at: p.occurred_at }); r.occurred_at = p.occurred_at; n.dates++; }
+      if (!r.merchant && p.merchant && p.kind === r.kind) {
+        r.merchant = await aliasOf(p.merchant); put(r.id, { merchant: r.merchant }); n.merchants++;
+        const c = await categorize(r.kind, r.merchant), dflt = r.kind === 'transfer_out' ? 'Transfers' : 'Uncategorized';
+        if (r.category === dflt && c !== dflt) { r.category = c; put(r.id, { category: c }); n.categories++; }
+      }
+    }
+    // Wallet pairing, as on arrival: top-ups already left out are matched first, then each wallet message without one
+    // leaves out the nearest top-up still counted within 5 minutes
+    const t = (r: { occurred_at: string | null; created_at: string }) => Date.parse(r.occurred_at ?? r.created_at);
+    const live = data.filter((r) => !drops.includes(r.id)), msgs = live.filter(walletPaid), tops = live.filter(topUp);
+    const done = new Set<string>(), used = new Set<string>();
+    for (const tp of tops.filter((x) => x.excluded && String(x.note ?? '').includes(VIA_WALLET))) {
+      const w = msgs.filter((m) => !done.has(m.id) && Math.abs(t(m) - t(tp)) <= PAIR_GAP).sort((a, c) => Math.abs(t(a) - t(tp)) - Math.abs(t(c) - t(tp)))[0];
+      if (w) done.add(w.id);
+    }
+    for (const w of msgs.filter((m) => !done.has(m.id))) {
+      const tp = tops.filter((x) => !x.excluded && !used.has(x.id) && Math.abs(t(x) - t(w)) <= PAIR_GAP).sort((a, c) => Math.abs(t(a) - t(w)) - Math.abs(t(c) - t(w)))[0];
+      if (tp) { used.add(tp.id); put(tp.id, { excluded: true, note: tp.note ? `${tp.note} · ${VIA_WALLET}` : VIA_WALLET }); n.pairs++; }
+    }
+    if (b?.dry) return json({ ok: true, dry: true, ...n, removed: drops.length });
+    for (const [pid, patch] of patches) { const { error: e } = await db.from('payments').update(patch).eq('id', pid); if (e) return json({ error: e.message }, 500); }
+    if (drops.length) { const { error: e } = await db.from('payments').delete().in('id', drops); if (e) return json({ error: e.message }, 500); }
+    return json({ ok: true, ...n, removed: drops.length });
   }
   // The bills the app found (its fixed costs), sent whole whenever they change, for the reminders
   if (req.method === 'PUT' && action === 'bills') {

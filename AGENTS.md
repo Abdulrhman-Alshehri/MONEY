@@ -305,6 +305,8 @@ They aren't on the bank account, so they never match a statement row. Each comes
 - A top-up with no wallet message nearby stays counted, so a lost wallet SMS loses nothing. One made more than 5 minutes before paying isn't paired; see Known issues.
 - Statement imports don't pair: an imported top-up whose SMS never came would count next to the wallet's message. An international purchase can also arrive without its type words or date (`بـ34.77 SAR من 1111* من SHOP بطاقة مدى *2222 في في المملكة المتحدة`, made up): it stays `unknown`.
 
+Since November 2026 the bank writes the shop with no space after `من` and no `في` before the date (made up): `شراء-POS بـ34 SAR منSAMPLE CAFE مدى-ابل*2222 26/11/26 21:36`. A cut-off name ends in `*` (`ل*3333 SAMPLE N. PERSO*`). The wallet's `إضافة اموال …` (money added to it) isn't stored: the bank's top-up SMS is the payment. After a wording change, `POST ?action=reparse` (full access, `{"dry":true}` first) rereads saved SMS: it fills missing merchants and dates, applies rules to rows still on the default category, pairs missed wallet top-ups, and removes unrecognised rows `parse()` now drops. Nothing counted is removed.
+
 - **Amount:** number before or after `SAR`.
 - **Merchant:** text after a `من` that isn't followed by a digit or `*`, up to `مدى`. Online purchases have two `من`; the first is the account. A wallet's Visa purchase names the shop after `لدى`.
 - **Date:** `dd/mm/yy`, or `yyyy-mm-dd` in a wallet's messages, with `hh:mm` on either side. Treated as Riyadh time. Without one, the time the SMS arrived (see `at` above).
